@@ -441,10 +441,129 @@ func TestMongoErasureIncludesAbandonedUploads(t *testing.T) {
 
 	require.Zero(t, countDocs(t, mg, "blob_chunks", bson.D{{Key: "upload_id", Value: "abandoned-" + mine}}),
 		"erasure left an abandoned upload's bytes behind")
-	// A live upload commits after the erasure, as a Postgres transaction in flight would.
-	require.Equal(t, int64(1), countDocs(t, mg, "blob_chunks", bson.D{{Key: "upload_id", Value: "in-flight-" + mine}}))
+	// The pending mark cannot tell a live upload from one that crashed an hour ago, so the
+	// erasure takes both. The live append then fails; see the test below.
+	require.Zero(t, countDocs(t, mg, "blob_chunks", bson.D{{Key: "upload_id", Value: "in-flight-" + mine}}),
+		"erasure left pending bytes of the account behind")
 	require.Equal(t, int64(1), countDocs(t, mg, "blob_chunks", bson.D{{Key: "upload_id", Value: "abandoned-" + theirs}}),
 		"erasure reached another account's chunks")
+}
+
+// hookReader yields n bytes, runs hook once, then yields n more bytes and ends.
+type hookReader struct {
+	n, served int
+	hook      func()
+}
+
+func (r *hookReader) Read(p []byte) (int, error) {
+	if r.served == r.n && r.hook != nil {
+		r.hook()
+		r.hook = nil
+	}
+	if r.served == 2*r.n {
+		return 0, io.EOF
+	}
+	limit := r.n - r.served%r.n
+	n := min(len(p), limit)
+	r.served += n
+	return n, nil
+}
+
+func TestMongoAppendAcrossAnErasureFailsAndLeavesNothing(t *testing.T) {
+	mg := mongoStore(t)
+	ctx := context.Background()
+	k := blobstore.BlobKey{Pseudonym: alice + t.Name(), DeviceID: device, Generation: 1, Seq: 1}
+
+	// The erasure lands after two chunks are stored and before the last two arrive. The
+	// append must not commit an entry that names bytes the erasure removed.
+	body := &hookReader{n: 2 * blobstore.ChunkBytes, hook: func() {
+		_, err := mg.DeleteAccount(ctx, k.Pseudonym)
+		require.NoError(t, err)
+	}}
+	_, _, err := mg.Append(ctx, k, "", body)
+	require.ErrorIs(t, err, blobstore.ErrUploadErased)
+
+	require.Zero(t, countDocs(t, mg, "blob_log", bson.D{{Key: fieldPseudonym, Value: k.Pseudonym}}),
+		"an append across an erasure committed an entry")
+	require.Zero(t, countDocs(t, mg, "blob_chunks", bson.D{{Key: fieldPseudonym, Value: k.Pseudonym}}),
+		"an append across an erasure left the account's bytes behind")
+}
+
+func TestMongoErasureBetweenCountAndCommitUndoesTheCommit(t *testing.T) {
+	mg := freshMongoStore(t)
+	ctx := context.Background()
+	k := blobstore.BlobKey{Pseudonym: alice + t.Name(), DeviceID: device, Generation: 1, Seq: 1}
+
+	// The erasure lands after the append counted its chunks and before the log insert, so
+	// the entry does commit. The count after the commit must catch it and undo the entry.
+	mg.BeforeCommitForTest(func() {
+		_, err := mg.DeleteAccount(ctx, k.Pseudonym)
+		require.NoError(t, err)
+	})
+	_, _, err := mg.Append(ctx, k, "", bytes.NewReader([]byte("erased at the last moment")))
+	require.ErrorIs(t, err, blobstore.ErrUploadErased)
+
+	require.Zero(t, countDocs(t, mg, "blob_log", bson.D{{Key: fieldPseudonym, Value: k.Pseudonym}}),
+		"an entry whose bytes the erasure took stayed committed")
+	require.Zero(t, countDocs(t, mg, "blob_chunks", bson.D{{Key: fieldPseudonym, Value: k.Pseudonym}}))
+}
+
+func TestMongoUnknownCommitStateKeepsChunksForTheSweep(t *testing.T) {
+	mg := freshMongoStore(t)
+	ctx := context.Background()
+	k := blobstore.BlobKey{Pseudonym: alice + t.Name(), DeviceID: device, Generation: 1, Seq: 1}
+
+	// The commit write fails the way a network drop does, so the insert can still apply on
+	// the server later. A discard now would strip the bytes from that entry.
+	mg.FailCommitsForTest()
+	_, _, err := mg.Append(ctx, k, "", bytes.NewReader([]byte("maybe committed")))
+	require.ErrorIs(t, err, blobstore.ErrInjectedCommit)
+	require.NotErrorIs(t, err, blobstore.ErrSeqConflict)
+
+	pending := bson.D{
+		{Key: fieldPseudonym, Value: k.Pseudonym},
+		{Key: "pending_until", Value: bson.D{{Key: "$exists", Value: true}}},
+	}
+	require.Equal(t, int64(1), countDocs(t, mg, "blob_chunks", pending),
+		"chunks of an upload in an unknown commit state were discarded")
+
+	// The entry never landed, so once the window passes the sweep reclaims the chunks.
+	_, err = mg.Database().Collection("blob_chunks").UpdateMany(ctx, pending,
+		bson.D{{Key: "$set", Value: bson.D{{Key: "pending_until", Value: time.Now().Add(-time.Minute)}}}})
+	require.NoError(t, err)
+	deleted, err := mg.SweepAbandonedUploads(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, deleted)
+	require.Zero(t, countDocs(t, mg, "blob_chunks", bson.D{{Key: fieldPseudonym, Value: k.Pseudonym}}))
+}
+
+func TestMongoDeletesCrossBatchBoundaries(t *testing.T) {
+	mg := freshMongoStore(t)
+	mg.SetDeleteBatchForTest(2)
+	ctx := context.Background()
+	p := alice + t.Name()
+
+	// Five entries per generation with a round size of two: three rounds, the last partial.
+	for gen := 1; gen <= 3; gen++ {
+		for seq := 1; seq <= 5; seq++ {
+			k := blobstore.BlobKey{Pseudonym: p, DeviceID: device, Generation: gen, Seq: seq}
+			_, _, err := mg.Append(ctx, k, "", bytes.NewReader([]byte("blob")))
+			require.NoError(t, err)
+		}
+	}
+
+	n, err := mg.DeleteGeneration(ctx, p, device, 1)
+	require.NoError(t, err)
+	require.Equal(t, int64(5), n)
+	require.Equal(t, int64(10), countDocs(t, mg, "blob_log", bson.D{{Key: fieldPseudonym, Value: p}}))
+	require.Equal(t, int64(10), countDocs(t, mg, "blob_chunks", bson.D{{Key: fieldPseudonym, Value: p}}),
+		"a pruned generation left chunks behind, or took another generation's")
+
+	n, err = mg.DeleteAccount(ctx, p)
+	require.NoError(t, err)
+	require.Equal(t, int64(10), n)
+	require.Zero(t, countDocs(t, mg, "blob_log", bson.D{{Key: fieldPseudonym, Value: p}}))
+	require.Zero(t, countDocs(t, mg, "blob_chunks", bson.D{{Key: fieldPseudonym, Value: p}}))
 }
 
 func TestMongoPingFailsOnceClosed(t *testing.T) {

@@ -41,6 +41,22 @@ const getBatchChunks = 2
 // sweep may already consider its chunks abandoned.
 var errUploadTooSlow = errors.New("upload exceeded the pending window")
 
+// errUploadErased fails an append whose chunks were removed while it streamed, which only
+// an account erasure does. Committing it would create an entry with missing bytes.
+var errUploadErased = errors.New("upload interrupted by account erasure")
+
+// commitTimeout bounds the commit steps of an append. They run detached from the request
+// context, so a client that hangs up at the last moment cannot leave the commit half done.
+const commitTimeout = 30 * time.Second
+
+// defaultDeleteBatch is how many log entries one delete round removes. A bound keeps the
+// $in filter far below the 16 MiB command limit however many entries an account holds.
+const defaultDeleteBatch = 500
+
+// deleteBatchTimeout bounds one delete round, which runs detached from the request context
+// so a canceled request cannot stop between the log delete and the chunk delete.
+const deleteBatchTimeout = 5 * time.Minute
+
 // sweepUploadLimit caps how many abandoned uploads one sweep reclaims, so the occasional
 // sweep piggybacking on an append stays cheap however much has piled up.
 const sweepUploadLimit = 100
@@ -99,6 +115,12 @@ type MongoStore struct {
 	logs   *mongo.Collection
 	chunks *mongo.Collection
 	now    func() time.Time
+
+	// insertLog is the commit write. A field so tests can make it fail the way a network
+	// drop does; production code never replaces it.
+	insertLog func(ctx context.Context, doc mongoLogDoc) error
+	// deleteBatch is the delete round size; see defaultDeleteBatch.
+	deleteBatch int
 }
 
 // IsMongoURL reports whether dsn is a MongoDB connection string rather than a Postgres
@@ -140,6 +162,12 @@ func NewMongoStore(ctx context.Context, uri string) (*MongoStore, error) {
 		logs:   db.Collection(mongoLogCollection),
 		chunks: db.Collection(mongoChunkCollection),
 		now:    time.Now,
+
+		deleteBatch: defaultDeleteBatch,
+	}
+	s.insertLog = func(ctx context.Context, doc mongoLogDoc) error {
+		_, insErr := s.logs.InsertOne(ctx, doc)
+		return insErr
 	}
 	if err = s.ensureIndexes(ctx); err != nil {
 		disconnect(ctx, client)
@@ -181,11 +209,16 @@ func keyFilter(k BlobKey) bson.D {
 //  3. Insert the log document. This is the commit: the unique key settles races.
 //  4. Clear the pending mark. A crash before this leaves a committed entry whose chunks
 //     still look pending; the sweep sees the log entry and finishes the job rather than
-//     deleting them. A committed entry never loses its bytes.
+//     deleting them.
 //
-// Any failure up to and including step 3 deletes this upload's chunks before returning,
-// so a dropped connection or a lost race leaves nothing behind, as a Postgres rollback
-// would.
+// A failure before step 3 deletes this upload's chunks before returning, as a Postgres
+// rollback would. A failure of step 3 itself deletes them only when the insert provably
+// did not apply; see settleFailedCommit.
+//
+// An account erasure removes pending chunks, so it can take chunks from an append that is
+// still streaming. Steps 3 and 4 therefore count the chunks: an append that lost any is
+// undone and fails with errUploadErased. Each chunk is either deleted by the erasure while
+// pending or unmarked by step 4, never both, so the count is exact.
 func (s *MongoStore) Append(ctx context.Context, k BlobKey, prev string, body io.Reader) (string, int64, error) {
 	s.maybeSweep(ctx)
 
@@ -205,12 +238,13 @@ func (s *MongoStore) Append(ctx context.Context, k BlobKey, prev string, body io
 
 	hasher := sha256.New()
 	buf := make([]byte, ChunkBytes)
-	var size int64
+	var size, written int64
 	for idx := 0; ; idx++ {
 		n, readErr := io.ReadFull(body, buf)
 		if n > 0 {
 			hasher.Write(buf[:n])
 			size += int64(n)
+			written++
 			if _, err = s.chunks.InsertOne(ctx, mongoChunkDoc{
 				UploadID: uploadID, Pseudonym: k.Pseudonym, DeviceID: k.DeviceID,
 				Generation: k.Generation, Seq: k.Seq, Idx: idx, Data: buf[:n],
@@ -240,23 +274,61 @@ func (s *MongoStore) Append(ctx context.Context, k BlobKey, prev string, body io
 		return "", 0, errUploadTooSlow
 	}
 
-	_, err = s.logs.InsertOne(ctx, mongoLogDoc{
+	// A client that hung up is refused here, while a discard is still provably safe. From
+	// here on the steps run on a context of their own.
+	if err = ctx.Err(); err != nil {
+		s.discardUpload(ctx, uploadID)
+		return "", 0, fmt.Errorf("commit upload: %w", err)
+	}
+	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
+	defer cancel()
+
+	// An erasure during the stream is the usual way to lose chunks. Catching it before the
+	// commit means no reader ever sees the entry.
+	present, err := s.chunks.CountDocuments(commitCtx, bson.D{{Key: fieldUploadID, Value: uploadID}})
+	if err != nil {
+		s.discardUpload(ctx, uploadID)
+		return "", 0, fmt.Errorf("count chunks: %w", err)
+	}
+	if present != written {
+		s.discardUpload(ctx, uploadID)
+		return "", 0, errUploadErased
+	}
+
+	err = s.insertLog(commitCtx, mongoLogDoc{
 		Pseudonym: k.Pseudonym, DeviceID: k.DeviceID, Generation: k.Generation, Seq: k.Seq,
 		Sha256: sha, PrevSha256: prev, Size: size, CreatedAt: s.now().UTC(), UploadID: uploadID,
 	})
 	if err != nil {
-		if err = s.settleFailedCommit(ctx, k, uploadID, err); err != nil {
+		if err = s.settleFailedCommit(commitCtx, k, uploadID, err); err != nil {
 			return "", 0, err
 		}
 	}
 
-	if _, err = s.chunks.UpdateMany(ctx,
+	// The filter is the upload id alone, so MatchedCount is the number of chunks that
+	// still exist, whether or not an earlier attempt already cleared their mark.
+	res, err := s.chunks.UpdateMany(commitCtx,
 		bson.D{{Key: fieldUploadID, Value: uploadID}},
 		bson.D{{Key: "$unset", Value: bson.D{{Key: "pending_until", Value: ""}}}},
-	); err != nil {
-		// Committed already; the sweep finishes this. Failing the append now would tell
+	)
+	if err == nil {
+		present = res.MatchedCount
+	} else {
+		// Committed already; the sweep clears the mark. Failing the append now would tell
 		// the client to retry a sequence it already holds.
 		slog.Warn("clear pending mark on committed upload", "error", err)
+		countCtx, cancelCount := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
+		present, err = s.chunks.CountDocuments(countCtx, bson.D{{Key: fieldUploadID, Value: uploadID}})
+		cancelCount()
+		if err != nil {
+			// The chunk count is unknown. Get checks every download against the promised
+			// size, so a loss cannot pass for a whole blob.
+			slog.Warn("verify chunks of committed upload", "error", err)
+			return sha, size, nil
+		}
+	}
+	if present != written {
+		return "", 0, s.undoCommit(commitCtx, uploadID)
 	}
 	return sha, size, nil
 }
@@ -496,14 +568,15 @@ func (s *MongoStore) DeleteGeneration(ctx context.Context, pseudonym, deviceID s
 // DeleteAccount implements BlobStore.
 //
 // No retention check, deliberately — see the interface doc. Besides the account's
-// committed entries it also removes chunks of the account's abandoned uploads, which are
-// the account's bytes too even though no log entry names them. Chunks of an upload still
-// inside its pending window are left alone: that upload is live and commits afterwards,
-// exactly as a Postgres transaction in flight across the erasure would.
+// committed entries it also removes every pending chunk of the account, which are the
+// account's bytes too even though no log entry names them. The pending mark cannot tell
+// a crashed upload from a live one, and an erasure that waits a day for the sweep is not
+// an erasure, so a live upload loses its chunks as well. Append detects that and fails
+// with errUploadErased instead of committing an entry with missing bytes.
 func (s *MongoStore) DeleteAccount(ctx context.Context, pseudonym string) (int64, error) {
 	return s.deleteEntries(ctx, bson.D{{Key: fieldPseudonym, Value: pseudonym}}, bson.D{
 		{Key: fieldPseudonym, Value: pseudonym},
-		{Key: "pending_until", Value: bson.D{{Key: "$lt", Value: s.now()}}},
+		{Key: "pending_until", Value: bson.D{{Key: "$exists", Value: true}}},
 	})
 }
 
@@ -557,9 +630,18 @@ func (s *MongoStore) ensureIndexes(ctx context.Context) error {
 // that arrives after the server applied the write (a network drop on the reply): it would
 // strip the bytes from a committed entry. So look first, and discard only when the log
 // entry is provably not ours.
+//
+// Finding no entry proves nothing either: an insert that timed out can still apply on the
+// server after this lookup. Only a duplicate-key error is the server's own word that the
+// insert did not apply. For anything else the chunks stay pending: if the entry lands
+// late they are its bytes, and if it never does the sweep reclaims them.
 func (s *MongoStore) settleFailedCommit(ctx context.Context, k BlobKey, uploadID string, insertErr error) error {
+	// A budget of its own: the failed insert may have used up the caller's.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
+	defer cancel()
+
 	var existing mongoLogDoc
-	findErr := s.logs.FindOne(context.WithoutCancel(ctx), keyFilter(k)).Decode(&existing)
+	findErr := s.logs.FindOne(ctx, keyFilter(k)).Decode(&existing)
 	switch {
 	case findErr == nil && existing.UploadID == uploadID:
 		return nil
@@ -568,14 +650,30 @@ func (s *MongoStore) settleFailedCommit(ctx context.Context, k BlobKey, uploadID
 		// gives a stale client, so the handler maps both to 409 rather than a 500.
 		s.discardUpload(ctx, uploadID)
 		return fmt.Errorf("%w: another append holds this sequence", ErrSeqConflict)
-	case errors.Is(findErr, mongo.ErrNoDocuments):
+	case errors.Is(findErr, mongo.ErrNoDocuments) && mongo.IsDuplicateKeyError(insertErr):
+		// The holder of the sequence was deleted between the insert and the lookup.
 		s.discardUpload(ctx, uploadID)
 		return fmt.Errorf("insert blob_log: %w", insertErr)
+	case errors.Is(findErr, mongo.ErrNoDocuments):
+		return fmt.Errorf("insert blob_log: %w (commit state unknown; chunks kept for the sweep)", insertErr)
 	default:
 		// Cannot tell whether the entry committed. Keep the chunks: if it did, they are
 		// its bytes; if it did not, the sweep reclaims them once the window passes.
 		return fmt.Errorf("insert blob_log: %w (commit state unknown: %w)", insertErr, findErr)
 	}
+}
+
+// undoCommit removes a log entry whose chunks an erasure took between the count and the
+// commit, then the chunks that are left. The entry goes first: if this stops halfway, a
+// leftover entry fails its download, and leftover chunks are only storage.
+func (s *MongoStore) undoCommit(ctx context.Context, uploadID string) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
+	defer cancel()
+	if _, err := s.logs.DeleteOne(ctx, bson.D{{Key: fieldUploadID, Value: uploadID}}); err != nil {
+		return fmt.Errorf("%w (undo commit: %w)", errUploadErased, err)
+	}
+	s.discardUpload(ctx, uploadID)
+	return errUploadErased
 }
 
 // nextSeq is the sequence an append to k's (pseudonym, device, generation) must carry.
@@ -621,42 +719,73 @@ func (s *MongoStore) maybeSweep(ctx context.Context) {
 // upload id rather than by blob key so an append in flight on the same key keeps its
 // bytes. extraChunks, when set, selects further chunk documents to remove.
 //
-// Log entries go first. A failure between the two steps leaves chunks no entry points at
-// (reclaimable storage), where the reverse order would leave entries whose bytes are
-// gone (a corrupted restore).
+// It works in rounds of deleteBatch entries, so neither the id list in memory nor the $in
+// filter grows with the account. Returns the entries removed, also when a later round
+// fails.
 func (s *MongoStore) deleteEntries(ctx context.Context, filter, extraChunks bson.D) (int64, error) {
-	cur, err := s.logs.Find(ctx, filter, options.Find().SetProjection(bson.D{{Key: fieldUploadID, Value: 1}}))
+	var n int64
+	for {
+		ids, err := s.uploadIDs(ctx, filter)
+		if err != nil {
+			return n, err
+		}
+		if len(ids) == 0 {
+			break
+		}
+		deleted, err := s.deleteUploads(ctx, ids)
+		n += deleted
+		if err != nil {
+			return n, err
+		}
+	}
+
+	if extraChunks != nil {
+		if _, err := s.chunks.DeleteMany(ctx, extraChunks); err != nil {
+			return n, err
+		}
+	}
+	return n, nil
+}
+
+// uploadIDs returns the upload ids of up to deleteBatch log entries matching filter.
+func (s *MongoStore) uploadIDs(ctx context.Context, filter bson.D) ([]string, error) {
+	cur, err := s.logs.Find(ctx, filter, options.Find().
+		SetProjection(bson.D{{Key: fieldUploadID, Value: 1}}).
+		SetLimit(int64(s.deleteBatch)))
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	var docs []mongoLogDoc
 	if err = cur.All(ctx, &docs); err != nil {
-		return 0, err
+		return nil, err
 	}
 	ids := make([]string, 0, len(docs))
 	for _, d := range docs {
 		ids = append(ids, d.UploadID)
 	}
+	return ids, nil
+}
 
-	var n int64
-	if len(ids) > 0 {
-		res, delErr := s.logs.DeleteMany(ctx, bson.D{{Key: fieldUploadID, Value: bson.D{{Key: "$in", Value: ids}}}})
-		if delErr != nil {
-			return 0, delErr
-		}
-		n = res.DeletedCount
-	}
+// deleteUploads removes one round: the log entries with these upload ids, then their
+// chunks. Returns the number of log entries removed.
+//
+// Log entries go first. A failure between the two steps leaves chunks no entry points at
+// (lost storage), where the reverse order would leave entries whose bytes are gone (a
+// corrupted restore). The round runs on a context of its own, so a canceled request
+// cannot be that failure.
+func (s *MongoStore) deleteUploads(ctx context.Context, ids []string) (int64, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deleteBatchTimeout)
+	defer cancel()
 
-	chunkFilter := bson.D{{Key: fieldUploadID, Value: bson.D{{Key: "$in", Value: ids}}}}
-	if extraChunks != nil {
-		chunkFilter = bson.D{{Key: "$or", Value: bson.A{chunkFilter, extraChunks}}}
+	in := bson.D{{Key: fieldUploadID, Value: bson.D{{Key: "$in", Value: ids}}}}
+	res, err := s.logs.DeleteMany(ctx, in)
+	if err != nil {
+		return 0, err
 	}
-	if len(ids) > 0 || extraChunks != nil {
-		if _, err = s.chunks.DeleteMany(ctx, chunkFilter); err != nil {
-			return n, err
-		}
+	if _, err = s.chunks.DeleteMany(ctx, in); err != nil {
+		return res.DeletedCount, err
 	}
-	return n, nil
+	return res.DeletedCount, nil
 }
 
 func newUploadID() (string, error) {
