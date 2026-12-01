@@ -10,7 +10,7 @@
 - **Pseudonymous Accounts**: The account is whatever key signed the proof; there is no identity parameter anywhere in the API
 - **Streaming Blobs**: Uploads and downloads stream through a fixed chunk buffer, up to a 200 MiB cap, so memory never scales with blob size
 - **Generational Retention**: Client-driven compaction keeps the current and previous generation; account erasure on request (GDPR Art. 17)
-- **Operations**: PostgreSQL or in-memory store, horizontally scalable replicas, optional OTLP traces and metrics
+- **Operations**: PostgreSQL, MongoDB or in-memory store, horizontally scalable replicas, optional OTLP traces and metrics
 
 ### Repository Layout
 - `cmd/server` – service entrypoint; `internal/` – server packages (auth proofs, blob store, nonce store, handlers, telemetry)

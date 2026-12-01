@@ -1,0 +1,65 @@
+# ------------------------------------------------------------------------------------
+#  MongoDB Integration
+#
+#  Purpose: Run the full Go test suite against a real MongoDB server.
+#
+#  The MongoDB-backed tests (blob store, nonce store, commit races, abandoned-upload
+#  sweep) skip unless TEST_MONGODB_URL is set. GoFortress is synced from the shared
+#  template and provisions no database, so without this workflow those tests would never
+#  run in CI. With it, every BlobStore invariant is enforced against both the memory and
+#  the MongoDB implementation.
+#
+#  The store needs no replica set (it uses no multi-document transactions), so a
+#  standalone server is a faithful stand-in for Atlas here.
+#
+#  Triggers: pushes to the default branch and every pull request.
+# ------------------------------------------------------------------------------------
+
+name: MongoDB
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - "**"
+
+# Security: Restrict default permissions (jobs must explicitly request what they need)
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: 🍃 MongoDB Integration Tests
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    services:
+      mongodb:
+        image: mongo:8
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.runCommand({ping: 1}).ok'"
+          --health-interval 10s --health-timeout 5s --health-retries 5
+        ports:
+          - 27017:27017
+    steps:
+      - name: 📥 Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 🐹 Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: 🧪 Test (memory + mongodb, race detector)
+        env:
+          TEST_MONGODB_URL: mongodb://127.0.0.1:27017/backup_cache_test
+        run: go test -race -count=1 ./...
