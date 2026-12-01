@@ -37,7 +37,7 @@
     "@bsv/sdk": "^3.0.0"
   },
   "devDependencies": {
-    "@bsv/sdk": "^4.1.1",
+    "@bsv/sdk": "^4.1.2",
     "typescript": "^7.0.2"
   }
 }

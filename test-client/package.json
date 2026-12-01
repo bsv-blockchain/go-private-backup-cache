@@ -9,6 +9,6 @@
   "dependencies": {
     "@bsv/auth": "^0.1.9",
     "@bsv/backup-cache-client": "*",
-    "@bsv/sdk": "^4.1.1"
+    "@bsv/sdk": "^4.1.2"
   }
 }
