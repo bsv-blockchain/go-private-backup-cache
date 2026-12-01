@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"testing"
@@ -38,8 +39,9 @@ func runSuffix() string {
 }
 
 // stores returns every BlobStore implementation available in this environment. The Postgres
-// implementation only participates when TEST_DATABASE_URL is set, so the suite still runs
-// meaningfully without a database while enforcing identical invariants when one is present.
+// implementation only participates when TEST_DATABASE_URL is set, and the MongoDB one when
+// TEST_MONGODB_URL is set, so the suite still runs meaningfully without a database while
+// enforcing identical invariants on every backend that is present.
 func stores(t *testing.T) map[string]blobstore.BlobStore {
 	t.Helper()
 	out := map[string]blobstore.BlobStore{"memory": blobstore.NewMemoryStore()}
@@ -49,6 +51,12 @@ func stores(t *testing.T) map[string]blobstore.BlobStore {
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, pg.Close()) })
 		out["postgres"] = pg
+	}
+	if uri := os.Getenv("TEST_MONGODB_URL"); uri != "" {
+		mg, err := blobstore.NewMongoStore(t.Context(), uri)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, mg.Close()) })
+		out["mongo"] = mg
 	}
 	return out
 }
@@ -380,5 +388,198 @@ func TestIndexAndManifestReportTheLog(t *testing.T) {
 		require.Len(t, devices, 1)
 		require.Equal(t, 3, devices[0].HeadSeq)
 		require.Equal(t, int64(3), devices[0].TotalBytes)
+	})
+}
+
+func TestIndexPagesByFromAndLimit(t *testing.T) {
+	eachStore(t, "index-paging", func(t *testing.T, s blobstore.BlobStore) {
+		ctx := context.Background()
+		p := alice + t.Name()
+		for seq := 1; seq <= 5; seq++ {
+			_, _, err := s.Append(ctx, blobstore.BlobKey{
+				Pseudonym: p, DeviceID: device, Generation: 1, Seq: seq,
+			}, "", bytes.NewReader([]byte{byte(seq)}))
+			require.NoError(t, err)
+		}
+
+		// A restore pages through a long log; every page must start exactly at from, stay
+		// in sequence order, and stop at limit, or entries are skipped or replayed twice.
+		entries, err := s.Index(ctx, p, device, 1, 2, 2)
+		require.NoError(t, err)
+		require.Len(t, entries, 2)
+		require.Equal(t, 2, entries[0].Seq)
+		require.Equal(t, 3, entries[1].Seq)
+
+		entries, err = s.Index(ctx, p, device, 1, 4, 100)
+		require.NoError(t, err)
+		require.Len(t, entries, 2)
+		require.Equal(t, 4, entries[0].Seq)
+		require.Equal(t, 5, entries[1].Seq)
+
+		entries, err = s.Index(ctx, p, device, 1, 6, 100)
+		require.NoError(t, err)
+		require.NotNil(t, entries, "an empty page must serialize as [] rather than null")
+		require.Empty(t, entries)
+	})
+}
+
+func TestIndexIsScopedToDeviceAndGeneration(t *testing.T) {
+	eachStore(t, "index-scoping", func(t *testing.T, s blobstore.BlobStore) {
+		ctx := context.Background()
+		p := alice + t.Name()
+
+		// Sequences are independent per (device, generation): each log starts at 1.
+		for _, k := range []blobstore.BlobKey{
+			{Pseudonym: p, DeviceID: "d1", Generation: 1, Seq: 1},
+			{Pseudonym: p, DeviceID: "d1", Generation: 2, Seq: 1},
+			{Pseudonym: p, DeviceID: "d2", Generation: 1, Seq: 1},
+			{Pseudonym: p, DeviceID: "d2", Generation: 1, Seq: 2},
+		} {
+			_, _, err := s.Append(ctx, k, "", bytes.NewReader([]byte(k.DeviceID)))
+			require.NoError(t, err)
+		}
+
+		entries, err := s.Index(ctx, p, "d1", 1, 1, 100)
+		require.NoError(t, err)
+		require.Len(t, entries, 1)
+
+		entries, err = s.Index(ctx, p, "d2", 1, 1, 100)
+		require.NoError(t, err)
+		require.Len(t, entries, 2)
+
+		entries, err = s.Index(ctx, bob+t.Name(), "d2", 1, 1, 100)
+		require.NoError(t, err)
+		require.Empty(t, entries, "another pseudonym's index must be empty")
+	})
+}
+
+func TestManifestSummarizesEveryDeviceAndGeneration(t *testing.T) {
+	eachStore(t, "manifest-shape", func(t *testing.T, s blobstore.BlobStore) {
+		ctx := context.Background()
+		p := alice + t.Name()
+
+		heads := map[string]string{}
+		for _, k := range []blobstore.BlobKey{
+			{Pseudonym: p, DeviceID: "d2", Generation: 1, Seq: 1},
+			{Pseudonym: p, DeviceID: "d1", Generation: 2, Seq: 1},
+			{Pseudonym: p, DeviceID: "d1", Generation: 2, Seq: 2},
+			{Pseudonym: p, DeviceID: "d1", Generation: 1, Seq: 1},
+		} {
+			sha, _, err := s.Append(ctx, k, "", bytes.NewReader([]byte("abcd")[:k.Seq+1]))
+			require.NoError(t, err)
+			heads[fmt.Sprintf("%s/%d", k.DeviceID, k.Generation)] = sha
+		}
+
+		// Another account's data must not leak into this manifest.
+		_, _, err := s.Append(ctx, blobstore.BlobKey{
+			Pseudonym: bob + t.Name(), DeviceID: "d1", Generation: 1, Seq: 1,
+		}, "", bytes.NewReader([]byte("theirs")))
+		require.NoError(t, err)
+
+		devices, err := s.Manifest(ctx, p)
+		require.NoError(t, err)
+		require.Len(t, devices, 3)
+
+		// Ordered by device then generation, so a client can diff manifests stably.
+		require.Equal(t, "d1", devices[0].DeviceID)
+		require.Equal(t, 1, devices[0].Generation)
+		require.Equal(t, "d1", devices[1].DeviceID)
+		require.Equal(t, 2, devices[1].Generation)
+		require.Equal(t, "d2", devices[2].DeviceID)
+
+		// The head is the newest sequence, and its sha is that entry's sha.
+		require.Equal(t, 2, devices[1].HeadSeq)
+		require.Equal(t, heads["d1/2"], devices[1].HeadSha256)
+		require.Equal(t, int64(2+3), devices[1].TotalBytes)
+		require.False(t, devices[1].UpdatedAt.IsZero())
+	})
+}
+
+func TestManifestOfAnEmptyAccountIsEmptyNotNil(t *testing.T) {
+	eachStore(t, "manifest-empty", func(t *testing.T, s blobstore.BlobStore) {
+		devices, err := s.Manifest(context.Background(), alice+t.Name())
+		require.NoError(t, err)
+		require.NotNil(t, devices, "an empty manifest must serialize as [] rather than null")
+		require.Empty(t, devices)
+	})
+}
+
+func TestDeleteGenerationRemovesEveryEntryOfThatGenerationOnly(t *testing.T) {
+	eachStore(t, "delete-generation", func(t *testing.T, s blobstore.BlobStore) {
+		ctx := context.Background()
+		p := alice + t.Name()
+		for gen := 1; gen <= 3; gen++ {
+			for seq := 1; seq <= 2; seq++ {
+				_, _, err := s.Append(ctx, blobstore.BlobKey{
+					Pseudonym: p, DeviceID: device, Generation: gen, Seq: seq,
+				}, "", bytes.NewReader([]byte("x")))
+				require.NoError(t, err)
+			}
+		}
+		// A second device whose generation 1 is outside its own retained window must not
+		// be touched by a prune of the first device.
+		for gen := 1; gen <= 3; gen++ {
+			_, _, err := s.Append(ctx, blobstore.BlobKey{
+				Pseudonym: p, DeviceID: "other", Generation: gen, Seq: 1,
+			}, "", bytes.NewReader([]byte("y")))
+			require.NoError(t, err)
+		}
+
+		n, err := s.DeleteGeneration(ctx, p, device, 1)
+		require.NoError(t, err)
+		require.Equal(t, int64(2), n, "the count is log entries")
+
+		for seq := 1; seq <= 2; seq++ {
+			_, _, err = s.Get(ctx, blobstore.BlobKey{Pseudonym: p, DeviceID: device, Generation: 1, Seq: seq})
+			require.ErrorIs(t, err, blobstore.ErrNotFound)
+		}
+		got, _ := mustGet(t, s, blobstore.BlobKey{Pseudonym: p, DeviceID: device, Generation: 2, Seq: 2})
+		require.Equal(t, []byte("x"), got)
+		got, _ = mustGet(t, s, blobstore.BlobKey{Pseudonym: p, DeviceID: "other", Generation: 1, Seq: 1})
+		require.Equal(t, []byte("y"), got)
+
+		// Pruning again finds nothing and is not an error.
+		n, err = s.DeleteGeneration(ctx, p, device, 1)
+		require.NoError(t, err)
+		require.Zero(t, n)
+	})
+}
+
+func TestDeleteGenerationOnAnEmptyDeviceRemovesNothing(t *testing.T) {
+	eachStore(t, "delete-empty", func(t *testing.T, s blobstore.BlobStore) {
+		n, err := s.DeleteGeneration(context.Background(), alice+t.Name(), device, 1)
+		require.NoError(t, err)
+		require.Zero(t, n)
+	})
+}
+
+func TestPrevSha256RoundTripsThroughTheIndex(t *testing.T) {
+	eachStore(t, "prev-sha", func(t *testing.T, s blobstore.BlobStore) {
+		ctx := context.Background()
+		p := alice + t.Name()
+
+		first, _, err := s.Append(ctx, blobstore.BlobKey{
+			Pseudonym: p, DeviceID: device, Generation: 1, Seq: 1,
+		}, "", bytes.NewReader([]byte("a")))
+		require.NoError(t, err)
+		_, _, err = s.Append(ctx, blobstore.BlobKey{
+			Pseudonym: p, DeviceID: device, Generation: 1, Seq: 2,
+		}, first, bytes.NewReader([]byte("b")))
+		require.NoError(t, err)
+
+		entries, err := s.Index(ctx, p, device, 1, 1, 100)
+		require.NoError(t, err)
+		require.Len(t, entries, 2)
+		// The first entry has no predecessor; it must come back as "" (omitted in JSON),
+		// not as some placeholder a client would try to match against.
+		require.Empty(t, entries[0].PrevSha256)
+		require.Equal(t, first, entries[1].PrevSha256)
+		require.False(t, entries[0].CreatedAt.IsZero())
+	})
+}
+
+func TestPingSucceedsOnAHealthyStore(t *testing.T) {
+	eachStore(t, "ping", func(t *testing.T, s blobstore.BlobStore) {
+		require.NoError(t, s.Ping(context.Background()))
 	})
 }

@@ -117,7 +117,7 @@ chunks; a reinstalled wallet replays them and is whole again. It turns recovery 
 - **Pseudonymous Accounts**: The account is the key that signed the proof; there is no identity parameter anywhere in the API
 - **Streaming Blobs**: Uploads and downloads stream through a bounded buffer, up to a 200 MiB cap per blob
 - **Generational Retention**: Client-driven compaction, two generations kept, account erasure on request (GDPR Art. 17)
-- **Production Operations**: PostgreSQL storage, freely scalable replicas, optional OTLP traces and metrics
+- **Production Operations**: PostgreSQL or MongoDB storage, freely scalable replicas, optional OTLP traces and metrics
 
 ### What's in the Box
 - **[`cmd/server`](cmd/server)** – the HTTP service, also published as a container image
@@ -218,6 +218,14 @@ docker run --rm -p 8080:8080 \
   ghcr.io/bsv-blockchain/go-private-backup-cache:latest
 ```
 
+`DATABASE_URL` picks the backend by its scheme: `mongodb://` or `mongodb+srv://` selects
+MongoDB (Atlas included), and anything else is treated as a PostgreSQL DSN. For MongoDB the
+database is the one named in the URI path, or `backup_cache` if the path is empty:
+
+```bash
+-e DATABASE_URL="mongodb+srv://user:pass@cluster0.example.mongodb.net/backup_cache"
+```
+
 Without `DATABASE_URL` the service runs on an in-memory store and logs a warning. That is for
 development only — everything is lost on restart, which for a backup service is a bad
 surprise.
@@ -227,7 +235,7 @@ surprise.
 | Variable                      | Default     | Description                                                                 |
 |-------------------------------|-------------|-----------------------------------------------------------------------------|
 | `SERVER_PRIVATE_KEY`          | –           | **Required.** 64 hex characters; the server's identity key (holds no funds) |
-| `DATABASE_URL`                | –           | PostgreSQL DSN. Unset means the in-memory store (development only)          |
+| `DATABASE_URL`                | –           | PostgreSQL DSN, or a `mongodb://` / `mongodb+srv://` URI for MongoDB. Unset means the in-memory store (development only) |
 | `PORT`                        | `8080`      | HTTP listen port                                                            |
 | `MAX_BLOB_BYTES`              | `209715200` | Per-blob cap (200 MiB), published at `GET /v1/limits`                       |
 | `LOG_LEVEL`                   | `info`      | `debug`, `info`, `warn` or `error`                                          |
@@ -310,7 +318,14 @@ user this service exists for: someone who lost their device and has not yet repl
 
 - **Replicas scale freely.** Authentication is stateless per request; the only shared
   state is the nonce table in Postgres, where an `INSERT ... ON CONFLICT` makes replay
-  refusal atomic across replicas. There is no handshake, no session and no sticky routing.
+  refusal atomic across replicas (on MongoDB, the nonce is the document `_id` and a
+  duplicate-key insert does the same). There is no handshake, no session and no sticky
+  routing.
+- **MongoDB needs no replica set.** The MongoDB store uses no multi-document transactions,
+  which would cap an upload at 60 seconds. An append streams its chunks under a fresh
+  upload id, then commits by inserting a single `blob_log` document; the unique key on that
+  document settles racing appends. Chunks of an upload whose process died are reclaimed by
+  a sampled sweep once they are a day old, and account erasure removes them immediately.
 - **Blobs are capped at 200 MiB** (`MAX_BLOB_BYTES`) so a 100 MB transaction fits with
   room for any honest encoding overhead. The cap is a policy number, not a memory number:
   the body streams through a 1 MiB chunk buffer into `blob_chunks` rows, and downloads
@@ -457,10 +472,11 @@ Run all tests with race detector (slower):
 magex test:race
 ```
 
-Include the PostgreSQL store (the Postgres-backed tests skip without a database):
+Include the PostgreSQL and MongoDB stores (the database-backed tests skip without one; set
+either or both):
 
 ```bash script
-TEST_DATABASE_URL=postgres://... go test ./... -race
+TEST_DATABASE_URL=postgres://... TEST_MONGODB_URL=mongodb://127.0.0.1:27017/backup_cache_test go test ./... -race
 ```
 
 Run the TypeScript client tests and the cross-language interop suite (see the [test-client README](test-client/README.md)):

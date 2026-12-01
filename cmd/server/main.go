@@ -102,10 +102,17 @@ func main() {
 // on restart — which for a backup service would be a bad surprise in production. The nonce
 // store rides the same switch: replay protection must live in the shared database once
 // there is one, or two replicas would each accept the same proof.
+//
+// A mongodb:// or mongodb+srv:// DATABASE_URL selects MongoDB; anything else is a
+// Postgres DSN.
 func openStore(ctx context.Context, cfg *config.Config, log *slog.Logger) (blobstore.BlobStore, nonce.Store, func(), error) {
 	if cfg.DatabaseURL == "" {
 		log.Warn("DATABASE_URL is not set — using an in-memory store; ALL DATA IS LOST ON RESTART")
 		return blobstore.WithTracing(blobstore.NewMemoryStore()), nonce.NewMemoryStore(), func() {}, nil
+	}
+
+	if blobstore.IsMongoURL(cfg.DatabaseURL) {
+		return openMongoStore(ctx, cfg, log)
 	}
 
 	pg, err := blobstore.NewPostgresStore(ctx, cfg.DatabaseURL)
@@ -121,4 +128,25 @@ func openStore(ctx context.Context, cfg *config.Config, log *slog.Logger) (blobs
 			log.Error("failed to close store", "error", cerr)
 		}
 	}, nil
+}
+
+// openMongoStore opens the MongoDB blob store and puts the nonce store on the same client.
+func openMongoStore(ctx context.Context, cfg *config.Config, log *slog.Logger) (blobstore.BlobStore, nonce.Store, func(), error) {
+	mg, err := blobstore.NewMongoStore(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	closeStore := func() { //nolint:contextcheck // shutdown outlives the boot context; Close bounds its own disconnect
+		if cerr := mg.Close(); cerr != nil {
+			log.Error("failed to close store", "error", cerr)
+		}
+	}
+
+	nonces, err := nonce.NewMongoStore(ctx, mg.Database())
+	if err != nil {
+		closeStore()
+		return nil, nil, nil, err
+	}
+	log.Info("using mongodb store", "database", mg.Database().Name())
+	return blobstore.WithTracing(mg), nonces, closeStore, nil
 }

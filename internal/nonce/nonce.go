@@ -2,7 +2,7 @@
 //
 // A proof is replayable for its whole validity window unless the nonce is consumed on
 // first sight. Consumption must be atomic across replicas, which is why the production
-// implementation is a Postgres insert rather than anything in-process.
+// implementations are a Postgres or MongoDB insert rather than anything in-process.
 package nonce
 
 import (
