@@ -230,6 +230,28 @@ Without `DATABASE_URL` the service runs on an in-memory store and logs a warning
 development only — everything is lost on restart, which for a backup service is a bad
 surprise.
 
+**Moving from PostgreSQL to MongoDB.** Changing `DATABASE_URL` alone starts on an empty store.
+`migrate-postgres-to-mongo`, shipped in the image next to the server, copies every committed
+blob first:
+
+```bash
+# Stop the server, so the source does not change under the run. Dry run, then -apply.
+docker run --rm --entrypoint migrate-postgres-to-mongo \
+  -e SOURCE_DSN="postgres://..." -e TARGET_URL="mongodb+srv://.../backup_cache" \
+  ghcr.io/bsv-blockchain/go-private-backup-cache:latest [-apply]
+```
+
+- **Kept exactly:** each blob's bytes and its log entry: sequence, `sha256`, `prev_sha256`,
+  size and `created_at`. Authentication nonces are not copied; they live minutes, and a
+  client whose nonce is gone authenticates again.
+- **Checked:** a dry run writes nothing (apart from the target's indexes) but reads every
+  source chunk and checks each blob against its log entry. `-apply` commits a blob only
+  when its bytes match, the same way an upload commits, and afterwards reads every copied
+  blob back and checks its `sha256`.
+- **Never overwrites:** a key already stored is reported as the same blob or a conflict, and
+  kept. A rerun copies nothing it already copied. Exit status 2 on a conflict or a failed
+  read-back, 1 on error.
+
 ### Configuration
 
 | Variable                      | Default     | Description                                                                 |
